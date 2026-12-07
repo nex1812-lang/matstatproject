@@ -1,5 +1,6 @@
 import Pkg
 Pkg.activate(@__DIR__)
+Pkg.instantiate(; allow_autoprecomp=false)
 using CSV, DataFrames, Statistics, Distributions, HypothesisTests, LinearAlgebra, SHA
 ENV["GKSwstype"] = "100"
 using Plots
@@ -26,6 +27,11 @@ age_mean, age_sd = mean(data.V1_AGE), std(data.V1_AGE)
 data.AGE_Z = (data.V1_AGE .- age_mean) ./ age_sd
 data.DELTA_NIHSS = data.V4_NIHSS_VALUE .- data.V1_NIHSS_VALUE
 data.PAIR_NIHSS = .!ismissing.(data.DELTA_NIHSS)
+data.BOCF_IMPUTED = ismissing.(data.V4_NIHSS_VALUE)
+data.NIHSS_V4_BOCF = coalesce.(data.V4_NIHSS_VALUE, data.V1_NIHSS_VALUE)
+data.DELTA_NIHSS_BOCF = data.NIHSS_V4_BOCF .- data.V1_NIHSS_VALUE
+@assert all(data.DELTA_NIHSS_BOCF[data.BOCF_IMPUTED] .== 0)
+@assert data.NIHSS_V4_BOCF[data.PAIR_NIHSS] == data.V4_NIHSS_VALUE[data.PAIR_NIHSS]
 @assert all(isequal.(data.DELTA_NIHSS, data.V4_NIHSS_CHG))
 for f in [:V1_NIHSS_VALUE, :V4_NIHSS_VALUE]
     @assert all(x -> 0 <= x <= 42, skipmissing(data[!, f]))
@@ -35,6 +41,7 @@ pairs = data[data.PAIR_NIHSS, :]
 groups = ["Препарат", "Плацебо"]
 save(name, df) = CSV.write(joinpath(out, name * ".csv"), df; bom=true)
 save("analytic_data", data)
+save("analytic_dictionary", CSV.read(joinpath(root, "data", "analytic_dictionary.csv"), DataFrame))
 save("complete_pairs", pairs)
 save("standardization", DataFrame(variable=["V1_AGE"], n=[nrow(data)], mean=[age_mean], sd=[age_sd]))
 
@@ -129,7 +136,7 @@ save("missing_test", DataFrame([chi_result(missingmat)]))
 drug = pairs[pairs.TRT01P .== groups[1], :]
 placebo = pairs[pairs.TRT01P .== groups[2], :]
 primary = DataFrame([welch(drug.DELTA_NIHSS, placebo.DELTA_NIHSS)])
-save("primary_welch", primary)
+save("welch_unadjusted_observed", primary)
 paired_tests = DataFrame()
 for g in groups
     x = Float64.(pairs[pairs.TRT01P .== g, :DELTA_NIHSS])
@@ -173,8 +180,8 @@ open(joinpath(out, "provenance.txt"), "w") do io
     println(io, "Raw rows: ", nrow(raw), "; raw columns: ", ncol(raw))
     println(io, "ITT rows: ", nrow(data), "; paired rows: ", nrow(pairs))
     println(io, "SD uses n-1; quantiles type 7; mean CI uses Student t, 95%.")
-    println(io, "Primary: two-sided Welch comparison of changes among observed pairs.")
-    println(io, "Ancova: OLS with HC3 standard errors, t reference with n-p df; supplementary only.")
+    println(io, "Main method: ANCOVA adjusted for baseline NIHSS, age and sex; observed and BOCF scenarios reported separately.")
+    println(io, "ANCOVA: OLS with HC3 standard errors, t reference with n-p df. BOCF sets missing endpoint to baseline; it is not an observed post-death measurement.")
 end
 
 default(fontfamily="Arial", size=(1100,650), dpi=160, guidefontsize=13,
@@ -324,3 +331,144 @@ let
     savefig(p, joinpath(destination, "section3_missing.png"))
     println("Построены 5 графиков раздела 3: ", destination)
 end
+
+
+direction = DataFrame()
+for g in vcat(["Все"], groups)
+    sub = g == "Все" ? pairs : pairs[pairs.TRT01P .== g, :]
+    for (label, condition) in [("Снижение", x -> x < 0),
+        ("Без изменения", x -> x == 0), ("Повышение", x -> x > 0)]
+        total = count(condition, sub.DELTA_NIHSS)
+        push!(direction, (;group=g, change=label, n=total,
+            denominator=nrow(sub), percent=100*total/nrow(sub)))
+    end
+end
+save("direction_summary", direction)
+endpoint_summary = desc[(desc.population .== "Pairs") .&
+    in.(desc.variable, Ref(["V1_NIHSS_VALUE", "V4_NIHSS_VALUE", "DELTA_NIHSS"])), :]
+save("endpoint_summary", endpoint_summary)
+
+residual_bins = DataFrame()
+fitted = X * beta
+edges = quantile(fitted, [0.0, 0.25, 0.5, 0.75, 1.0])
+for i in 1:4
+    ix = (fitted .>= edges[i]) .&
+        (i == 4 ? fitted .<= edges[i+1] : fitted .< edges[i+1])
+    push!(residual_bins, (;bin=i, n=sum(ix), fitted_mean=mean(fitted[ix]),
+        residual_mean=mean(residuals[ix]), residual_sd=std(residuals[ix])))
+end
+save("residual_bins", residual_bins)
+println("Таблицы конечных точек и направления изменений сохранены.")
+
+function fit_ancova(frame, outcome; sex=true, interaction=:none)
+    X = hcat(ones(nrow(frame)), frame.TRT_DRUG, frame.V1_NIHSS_VALUE, frame.AGE_Z)
+    terms = ["Intercept", "TRT_DRUG", "V1_NIHSS_VALUE", "AGE_Z"]
+    if sex
+        X = hcat(X, frame.SEX_FEMALE)
+        push!(terms, "SEX_FEMALE")
+    end
+    if interaction == :sex
+        X = hcat(X, frame.TRT_DRUG .* frame.SEX_FEMALE)
+        push!(terms, "TRT_DRUG_x_SEX_FEMALE")
+    elseif interaction == :baseline
+        X = hcat(X, frame.TRT_DRUG .* (frame.V1_NIHSS_VALUE .- mean(frame.V1_NIHSS_VALUE)))
+        push!(terms, "TRT_DRUG_x_BASELINE_CENTERED")
+    end
+    y = Float64.(frame[!, outcome])
+    b = X \ y
+    e = y - X*b
+    A = inv(X'X)
+    h = vec(sum((X*A).*X; dims=2))
+    @assert rank(X) == size(X,2)
+    @assert all(h .< 1)
+    V = A * (X' * Diagonal((e ./ (1 .- h)).^2) * X) * A
+    se = sqrt.(diag(V))
+    df = length(y)-size(X,2)
+    conventional_se = sqrt.(diag(A) .* (sum(e.^2)/df))
+    critical = quantile(TDist(df), 0.975)
+    table = DataFrame(term=terms, estimate=b, se_hc3=se,
+        ci_low=b-critical*se, ci_high=b+critical*se,
+        t=b./se, df=fill(df,length(b)), p=2 .* ccdf.(TDist(df), abs.(b./se)),
+        se_classical=conventional_se,
+        p_classical=2 .* ccdf.(TDist(df), abs.(b./conventional_se)))
+    (;table, X, y, b, e, V, h, df)
+end
+
+case_summary = DataFrame()
+model_comparison = DataFrame()
+interaction_tests = DataFrame()
+sex_description = DataFrame()
+for (scenario, frame, outcome, delta) in [
+    ("Observed", pairs, :V4_NIHSS_VALUE, :DELTA_NIHSS),
+    ("BOCF", data, :NIHSS_V4_BOCF, :DELTA_NIHSS_BOCF)]
+    full = fit_ancova(frame, outcome)
+    reduced = fit_ancova(frame, outcome; sex=false)
+    save("ancova_"*lowercase(scenario), full.table)
+    save("ancova_without_sex_"*lowercase(scenario), reduced.table)
+    for (label, fit) in [("С полом", full), ("Без пола", reduced)]
+        r = fit.table[fit.table.term .== "TRT_DRUG", :][1,:]
+        push!(model_comparison, (;scenario, model=label, n=nrow(frame),
+            effect=r.estimate, se_hc3=r.se_hc3, ci_low=r.ci_low, ci_high=r.ci_high,
+            F_hc3=r.t^2, df1=1, df2=fit.df, p=r.p, p_classical=r.p_classical))
+    end
+    for interaction in [:sex, :baseline]
+        fit = fit_ancova(frame, outcome; interaction)
+        save("ancova_interaction_"*string(interaction)*"_"*lowercase(scenario), fit.table)
+        r = fit.table[end,:]
+        push!(interaction_tests, (;scenario, interaction=string(interaction),
+            estimate=r.estimate, ci_low=r.ci_low, ci_high=r.ci_high, p=r.p))
+    end
+    for g in vcat(["Все"], groups)
+        sub = g == "Все" ? frame : frame[frame.TRT01P .== g,:]
+        push!(case_summary, (;scenario, group=g, n=nrow(sub),
+            imputed=sum(sub.BOCF_IMPUTED), baseline_mean=mean(sub.V1_NIHSS_VALUE),
+            endpoint_mean=mean(sub[!,outcome]), endpoint_sd=std(sub[!,outcome]),
+            change_mean=mean(sub[!,delta]), change_sd=std(sub[!,delta]),
+            change_median=median(sub[!,delta])))
+    end
+    for level in ["Ж","М"], g in groups
+        sub = frame[(frame.V1_SEX .== level) .& (frame.TRT01P .== g),:]
+        push!(sex_description, (;scenario, group=g, sex=level, n=nrow(sub),
+            baseline_mean=mean(sub.V1_NIHSS_VALUE), endpoint_mean=mean(sub[!,outcome]),
+            change_mean=mean(sub[!,delta])))
+    end
+end
+save("scenario_descriptive", case_summary)
+save("ancova_comparison", model_comparison)
+save("interaction_tests_exploratory", interaction_tests)
+save("sex_descriptive_by_scenario", sex_description)
+
+death_audit = DataFrame()
+for g in vcat(["Все"], groups)
+    sub = g == "Все" ? data : data[data.TRT01P .== g,:]
+    missing_endpoint = ismissing.(sub.V4_NIHSS_VALUE)
+    death = coalesce.(sub.CTEND_ALIVE .== 0, false)
+    death120 = coalesce.(sub.CTEND_DTH120 .== 1, false)
+    reason_death = coalesce.(sub.CTEND_REASON .== "Смерть", false)
+    @assert death == death120 == reason_death
+    push!(death_audit, (;group=g, n=nrow(sub), missing_endpoint=sum(missing_endpoint),
+        death_all=sum(death), death_percent=100*mean(death),
+        death_missing=sum(death .& missing_endpoint), death_observed=sum(death .& .!missing_endpoint),
+        dropout_missing=count(missing_endpoint .& coalesce.(sub.CTEND_REASON .== "Выбывание",false)),
+        unknown_missing=count(missing_endpoint .& ismissing.(sub.CTEND_REASON))))
+end
+save("death_and_missing_audit", death_audit)
+imputed = data[data.BOCF_IMPUTED, [:SUBJID,:TRT01P,:V1_NIHSS_VALUE,:V4_NIHSS_VALUE,
+    :NIHSS_V4_BOCF,:DELTA_NIHSS_BOCF,:CTEND_REASON,:CTEND_ALIVE]]
+@assert nrow(imputed) == 140
+save("bocf_replacements", imputed)
+save("analytic_data_bocf", data)
+
+display_rows = model_comparison[model_comparison.model .== "С полом", :]
+p = plot(yticks=(1:2,["Наблюдаемые оценки (n=560)","Перенос исходной оценки (n=700)"]),
+    xlabel="Скорректированная разность NIHSS: препарат минус плацебо",
+    ylims=(0.4,2.6), xlims=(-3.2,0.4), legend=false, size=(1250,600), left_margin=12Plots.mm)
+for i in 1:2
+    r=display_rows[i,:]
+    scatter!(p,[r.effect],[i];xerror=([r.effect-r.ci_low],[r.ci_high-r.effect]),
+        color=colors[i],markersize=7,linewidth=2)
+end
+vline!(p,[0];color=:black,linestyle=:dash)
+savefig(p,joinpath(fig,"ancova_scenarios.png"))
+println("ANCOVA и сценарий BOCF рассчитаны; исходные оценки не перезаписаны.")
+show(stdout,MIME("text/plain"),model_comparison)
